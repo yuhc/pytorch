@@ -1201,12 +1201,25 @@ class DeviceCachingAllocator {
   // whether they came from graph_pools or one of the BlockPools above.
   ska::flat_hash_set<Block*> active_blocks;
 
-  // captures_underway tracks if we are diverting some
-  // allocations to a specific pool.
-  // Most of the time it's empty, in which case malloc can avoid calling
-  // cudaStreamGetCaptureInfo in the hot path.
-  std::vector<std::pair<MempoolId_t, std::function<bool(cudaStream_t)>>>
-      captures_underway;
+  // pool_diversions is a LIFO stack that tracks active pool redirections.
+  // Each entry diverts matching allocations to a specific PrivatePool.
+  // Entries are pushed by beginAllocateToPool (for both user mempools and
+  // CUDA graph captures) and popped by endAllocateToPool.
+  //
+  // The is_graph_capture flag distinguishes actual CUDA graph captures from
+  // user mempools. User mempools should not impose any graph capture
+  // restrictions.
+  struct PoolDiversion {
+    MempoolId_t mempool_id;
+    std::function<bool(cudaStream_t)> filter;
+    bool is_graph_capture;
+  };
+  std::vector<PoolDiversion> pool_diversions;
+
+  // Count of entries in pool_diversions that have is_graph_capture == true.
+  // Protected by mutex (same as pool_diversions).  Provides O(1)
+  // has_graph_capture_underway() on the malloc/free hot path.
+  int graph_capture_count_ = 0;
 
   // tracks which pools we can use as a last resort before ooming
   ska::flat_hash_set<MempoolId_t, MempoolIdHash> use_on_oom_pools;
@@ -1404,17 +1417,20 @@ class DeviceCachingAllocator {
 
     std::unique_lock<std::recursive_mutex> lock(mutex);
 
-    if (C10_LIKELY(captures_underway.empty())) {
+    if (C10_LIKELY(!has_graph_capture_underway())) {
       // Processes end-of-life events for outstanding allocations used on
       // multiple streams (checks if their GPU-side uses are complete and
       // recycles their memory if so)
       //
-      // Q. Why skip process_events if a capture might be underway?
+      // Q. Why skip process_events if a graph capture might be underway?
       // A. process_events involves cudaEventQueries, illegal during CUDA graph
       //    capture.
       //    Dumb simple solution: defer reclaiming these allocations until after
       //    capture. Cross-stream memory use is uncommon, so the deferral's
       //    effect on memory use during capture should be small.
+      //
+      // Note: user mempools (via use_mem_pool) are also in pool_diversions
+      // but do NOT involve graph capture, so process_events is safe for them.
       process_events(context);
     } else {
       if (CUDAAllocatorConfig::graph_capture_record_stream_reuse()) {
@@ -1471,7 +1487,9 @@ class DeviceCachingAllocator {
           || (release_available_cached_blocks(params, context) &&
               alloc_block(params, false, context, lock))
           // Free all non-split cached blocks and retry alloc.
-          || (C10_LIKELY(captures_underway.empty()) &&
+          // Only skip this during actual graph capture
+          // User mempools should be able to reclaim cached memory.
+          || (C10_LIKELY(!has_graph_capture_underway()) &&
               release_cached_blocks(context, {0, 0}) &&
               alloc_block(params, true, context, lock));
     }
@@ -1908,11 +1926,11 @@ class DeviceCachingAllocator {
     if (graph_reuse_context.find(info.capture_id) ==
         graph_reuse_context.end()) {
       bool found = false;
-      // Use the reverse iterator to search captures_underway in LIFO order.
-      for (auto it = captures_underway.rbegin(); it != captures_underway.rend();
+      // Use the reverse iterator to search pool_diversions in LIFO order.
+      for (auto it = pool_diversions.rbegin(); it != pool_diversions.rend();
            ++it) {
-        if (it->second(stream)) {
-          auto graph_pool = graph_pools.find(it->first);
+        if (it->filter(stream)) {
+          auto graph_pool = graph_pools.find(it->mempool_id);
           TORCH_INTERNAL_ASSERT(
               graph_pool != graph_pools.end(),
               "Could not find graph pool for capture.");
@@ -2001,7 +2019,7 @@ class DeviceCachingAllocator {
 
     // If the block has been used on more than one stream, handle accordingly.
     if (!block->stream_uses.empty()) {
-      if (C10_UNLIKELY(!captures_underway.empty())) {
+      if (C10_UNLIKELY(has_graph_capture_underway())) {
         if (CUDAAllocatorConfig::graph_capture_record_stream_reuse()) {
           // record_free_markers returns a vector of free markers,
           // or an empty vector if any associated stream is not currently
@@ -2082,7 +2100,7 @@ class DeviceCachingAllocator {
       return;
     }
     block->stream_uses.insert(stream);
-    if (C10_UNLIKELY(!captures_underway.empty())) {
+    if (C10_UNLIKELY(has_graph_capture_underway())) {
       block_to_cudagraph_stream_uses[block].insert(stream);
     }
   }
@@ -2637,19 +2655,23 @@ class DeviceCachingAllocator {
 
   // See Note [Interaction with CUDA graph capture]
 
-  // Called by CUDAGraph::capture_begin
+  // Called by CUDAGraph::capture_begin and use_mem_pool
   void beginAllocateToPool(
       MempoolId_t mempool_id,
-      std::function<bool(cudaStream_t)> filter) {
+      std::function<bool(cudaStream_t)> filter,
+      bool is_graph_capture = false) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     create_or_incref_pool(mempool_id);
-    for (auto it = captures_underway.begin(); it != captures_underway.end();
-         ++it) {
+    for (auto& entry : pool_diversions) {
       TORCH_CHECK(
-          it->first != mempool_id,
+          entry.mempool_id != mempool_id,
           "beginAllocateToPool: already recording to mempool_id");
     }
-    captures_underway.emplace_back(mempool_id, std::move(filter));
+    pool_diversions.push_back(
+        {mempool_id, std::move(filter), is_graph_capture});
+    if (is_graph_capture) {
+      ++graph_capture_count_;
+    }
   }
 
   // Called by CUDAGraph::capture_end
@@ -2670,10 +2692,12 @@ class DeviceCachingAllocator {
       mempool_to_capture_id.erase(mempool_id);
     }
 
-    for (auto it = captures_underway.begin(); it != captures_underway.end();
-         ++it) {
-      if (it->first == mempool_id) {
-        captures_underway.erase(it);
+    for (auto it = pool_diversions.begin(); it != pool_diversions.end(); ++it) {
+      if (it->mempool_id == mempool_id) {
+        if (it->is_graph_capture) {
+          --graph_capture_count_;
+        }
+        pool_diversions.erase(it);
         return;
       }
     }
@@ -3072,17 +3096,20 @@ class DeviceCachingAllocator {
     return subsumed_size;
   }
 
+  bool has_graph_capture_underway() const {
+    return graph_capture_count_ > 0;
+  }
+
   BlockPool& get_pool(size_t size, cudaStream_t stream) {
-    // captures_underway is a conservative guess that the current stream may be
-    // capturing. It's only non-empty if some thread has begun and not yet ended
-    // a capture, so it's usually 0, and we can short-circuit
-    // cudaStreamCaptureStatus (which does a TLS lookup).
-    if (C10_UNLIKELY(!captures_underway.empty())) {
-      // Use the reverse iterator to search captures_underway in LIFO order.
-      for (auto it = captures_underway.rbegin(); it != captures_underway.rend();
+    // pool_diversions is a LIFO stack of active pool redirections.  Most of
+    // the time it's empty, in which case we return the default pools without
+    // any filter evaluation.
+    if (C10_UNLIKELY(!pool_diversions.empty())) {
+      // Use the reverse iterator to search pool_diversions in LIFO order.
+      for (auto it = pool_diversions.rbegin(); it != pool_diversions.rend();
            ++it) {
-        if (it->second(stream)) {
-          auto it1 = graph_pools.find(it->first);
+        if (it->filter(stream)) {
+          auto it1 = graph_pools.find(it->mempool_id);
           TORCH_INTERNAL_ASSERT(it1 != graph_pools.end());
           if (size <= kSmallSize) {
             return it1->second->small_blocks;
@@ -3444,8 +3471,9 @@ class DeviceCachingAllocator {
       const std::shared_ptr<GatheredContext>& context,
       MempoolId_t mempool_id) {
     if (mempool_id.first == 0 && mempool_id.second == 0 &&
-        captures_underway.empty()) {
-      // If there is no active mempool, we work on releasing *all* blocks.
+        !has_graph_capture_underway()) {
+      // If no graph capture is underway, we can release *all* default pool
+      // blocks.
 
       // First ensure that all blocks that can't currently be allocated due to
       // outstanding events are returned to the pool.
@@ -3657,9 +3685,9 @@ class DeviceCachingAllocator {
     // Synchronize on outstanding events and then free associated blocks.
     stats.num_sync_all_streams++;
 
-    // This function syncs, so capture should not be underway. Might as well
-    // make sure capture-deferred end of life events get processed too.
-    TORCH_INTERNAL_ASSERT(captures_underway.empty());
+    // This function syncs, so graph capture should not be underway. Might as
+    // well make sure capture-deferred end of life events get processed too.
+    TORCH_INTERNAL_ASSERT(!has_graph_capture_underway());
     insert_events_deferred_until_no_capture(context);
 
     for (auto it = cuda_events.begin(); it != cuda_events.end();) {
@@ -4348,10 +4376,11 @@ class NativeCachingAllocator : public CUDAAllocator {
   void beginAllocateToPool(
       c10::DeviceIndex device,
       MempoolId_t mempool_id,
-      std::function<bool(cudaStream_t)> filter) override {
+      std::function<bool(cudaStream_t)> filter,
+      bool is_graph_capture = false) override {
     assertValidDevice(device);
     device_allocator[device]->beginAllocateToPool(
-        std::move(mempool_id), std::move(filter));
+        std::move(mempool_id), std::move(filter), is_graph_capture);
   }
 
   void endAllocateToPool(c10::DeviceIndex device, MempoolId_t mempool_id)

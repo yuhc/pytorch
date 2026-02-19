@@ -502,8 +502,14 @@ class DeviceCachingAllocator {
   RecordContext record_context_ = RecordContext::NEVER;
   RingBuffer<TraceEntry> alloc_buffer;
   std::unordered_set<TraceEntry::Action> skip_actions_list;
-  std::vector<std::pair<MempoolId_t, std::function<bool(sycl::queue*)>>>
-      captures_underway;
+  struct PoolDiversion {
+    MempoolId_t mempool_id;
+    std::function<bool(sycl::queue*)> filter;
+    bool is_graph_capture;
+  };
+  std::vector<PoolDiversion> pool_diversions;
+  int graph_capture_count_ = 0;
+
   ska::flat_hash_map<MempoolId_t, std::unique_ptr<PrivatePool>, MempoolIdHash>
       graph_pools;
   // Pools no longer referenced by any graph.
@@ -667,13 +673,15 @@ class DeviceCachingAllocator {
     }
   }
 
+  bool has_graph_capture_underway() const {
+    return graph_capture_count_ > 0;
+  }
+
   BlockPool& get_pool(size_t size, sycl::queue* queue) {
-    if (C10_UNLIKELY(!captures_underway.empty())) {
-      for (auto& entry : captures_underway) {
-        // lookup for mempool id matching current capture graph
-        if (entry.second(queue)) {
-          auto it1 = graph_pools.find(entry.first);
-          // lookup mempool
+    if (C10_UNLIKELY(!pool_diversions.empty())) {
+      for (auto& entry : pool_diversions) {
+        if (entry.filter(queue)) {
+          auto it1 = graph_pools.find(entry.mempool_id);
           TORCH_INTERNAL_ASSERT(it1 != graph_pools.end());
           if (size <= kSmallSize) {
             return it1->second->small_blocks;
@@ -1129,7 +1137,7 @@ class DeviceCachingAllocator {
       MempoolId_t mempool_id) {
     bool streams_synced = false;
     if (mempool_id.first == 0 && mempool_id.second == 0 &&
-        captures_underway.empty()) {
+        !has_graph_capture_underway()) {
       synchronize_and_free_events(context);
       // See Note [Safe to Free Blocks on BlockPool]
       c10::xpu::syncStreamsOnDevice(device_index);
@@ -1358,7 +1366,7 @@ class DeviceCachingAllocator {
     auto context = maybeGatherContext(RecordContext::STATE);
 
     std::scoped_lock<std::recursive_mutex> lock(mutex);
-    if (C10_LIKELY(captures_underway.empty())) {
+    if (C10_LIKELY(!has_graph_capture_underway())) {
       process_events(context);
     }
     size_t size = round_size(orig_size);
@@ -1731,33 +1739,40 @@ class DeviceCachingAllocator {
     return it->second->use_count;
   }
 
-  // Called by XPUGraph::capture_begin
+  // Called by XPUGraph::capture_begin and use_mem_pool
   void beginAllocateToPool(
       MempoolId_t mempool_id,
-      std::function<bool(sycl::queue*)> filter) {
+      std::function<bool(sycl::queue*)> filter,
+      bool is_graph_capture = false) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
     create_or_incref_pool(mempool_id);
-    auto not_found = std::all_of(
-        captures_underway.begin(),
-        captures_underway.end(),
-        [&](const auto& entry) { return entry.first != mempool_id; });
-    TORCH_CHECK(
-        not_found, "beginAllocateToPool: already recording to mempool_id");
-    captures_underway.emplace_back(mempool_id, std::move(filter));
+    for (const auto& entry : pool_diversions) {
+      TORCH_CHECK(
+          entry.mempool_id != mempool_id,
+          "beginAllocateToPool: already recording to mempool_id");
+    }
+    pool_diversions.push_back(
+        {mempool_id, std::move(filter), is_graph_capture});
+    if (is_graph_capture) {
+      ++graph_capture_count_;
+    }
   }
 
   // Called by XPUGraph::capture_end
   void endAllocateToPool(MempoolId_t mempool_id) {
     std::lock_guard<std::recursive_mutex> lock(mutex);
 
-    auto it = std::find_if(
-        captures_underway.begin(),
-        captures_underway.end(),
-        [&](const auto& entry) { return entry.first == mempool_id; });
+    for (auto it = pool_diversions.begin(); it != pool_diversions.end(); ++it) {
+      if (it->mempool_id == mempool_id) {
+        if (it->is_graph_capture) {
+          --graph_capture_count_;
+        }
+        pool_diversions.erase(it);
+        return;
+      }
+    }
     TORCH_INTERNAL_ASSERT(
-        it != captures_underway.end(),
-        "endAllocatePool: not currently recording to mempool_id");
-    captures_underway.erase(it);
+        false, "endAllocatePool: not currently recording to mempool_id");
   }
 
   // Called by XPUGraph::reset and MemPool::~MemPool()
@@ -2016,10 +2031,11 @@ class NativeCachingAllocator : public XPUAllocator {
   void beginAllocateToPool(
       c10::DeviceIndex device,
       MempoolId_t mempool_id,
-      std::function<bool(sycl::queue*)> filter) {
+      std::function<bool(sycl::queue*)> filter,
+      bool is_graph_capture = false) {
     assertValidDevice(device);
     device_allocators[device]->beginAllocateToPool(
-        std::move(mempool_id), std::move(filter));
+        std::move(mempool_id), std::move(filter), is_graph_capture);
   }
 
   void endAllocateToPool(c10::DeviceIndex device, MempoolId_t mempool_id) {
@@ -2097,9 +2113,10 @@ void createOrIncrefPool(
 void beginAllocateToPool(
     c10::DeviceIndex device,
     MempoolId_t mempool_id,
-    std::function<bool(sycl::queue*)> filter) {
+    std::function<bool(sycl::queue*)> filter,
+    bool is_graph_capture) {
   return native_allocator.beginAllocateToPool(
-      device, mempool_id, std::move(filter));
+      device, mempool_id, std::move(filter), is_graph_capture);
 }
 
 void endAllocateToPool(c10::DeviceIndex device, MempoolId_t mempool_id) {
