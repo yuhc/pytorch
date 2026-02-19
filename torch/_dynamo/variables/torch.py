@@ -2730,6 +2730,7 @@ For now, dynamo will explicitly graph break when it encounters user code with th
         decorated_fn = self.value
         real_impl = decorated_fn._torchdynamo_leaf_real_fn
         fake_impl = decorated_fn._torchdynamo_leaf_fake_fn
+        mutates_args = decorated_fn._torchdynamo_leaf_mutates_args
 
         if fake_impl is None:
             raise ValueError(
@@ -2742,6 +2743,7 @@ For now, dynamo will explicitly graph break when it encounters user code with th
         args_with_states, kwargs_with_states = self._extract_nn_module_states(
             tx, args, kwargs
         )
+
         flat_args_var, input_spec_var = _make_inlined(tx, pytree.tree_flatten)(
             VariableTracker.build(tx, (args_with_states, kwargs_with_states))
         ).unpack_var_sequence(tx)
@@ -2750,11 +2752,51 @@ For now, dynamo will explicitly graph break when it encounters user code with th
         ]
         input_spec = input_spec_var.as_python_constant()
 
-        # Wrap user fn to support nn.Module inputs and pytree inputs/outputs.
-        # The wrapped function:
-        # 1. Takes unflattened args/kwargs with nn.Module restored from LeafModuleState
-        # 2. Calls the original fn with args/kwargs
-        # 3. Flattens the output and captures/verifies the output spec
+        mutated_flat_indices = ""
+        if mutates_args:
+            import inspect
+
+            from torch._higher_order_ops.invoke_leaf_function import LeafModuleState
+
+            class _AttrDict:
+                pass
+
+            def _set_nested_attr(obj: _AttrDict, fqn: str, value: Any) -> None:
+                parts = fqn.split(".")
+                for part in parts[:-1]:
+                    if not hasattr(obj, part):
+                        setattr(obj, part, _AttrDict())
+                    obj = getattr(obj, part)
+                setattr(obj, parts[-1], value)
+
+            def _lms_to_attr_dict(val: Any) -> Any:
+                if isinstance(val, LeafModuleState):
+                    target = _AttrDict()
+                    for fqn, sentinel in val.named_parameters.items():
+                        _set_nested_attr(target, fqn, sentinel)
+                    for fqn, sentinel in val.named_buffers.items():
+                        _set_nested_attr(target, fqn, sentinel)
+                    return target
+                return val
+
+            sig = inspect.signature(real_impl)
+            sentinels = list(range(len(flat_arg_proxies)))
+            args_struct, kwargs_struct = pytree.tree_unflatten(sentinels, input_spec)
+            args_eval, kwargs_eval = pytree.tree_map(
+                _lms_to_attr_dict,
+                (args_struct, kwargs_struct),
+                is_leaf=lambda x: isinstance(x, LeafModuleState),
+            )
+            namespace = dict(sig.bind(*args_eval, **kwargs_eval).arguments)
+
+            indices = set()
+            for expr in mutates_args:
+                result = eval(expr, {"__builtins__": {}}, namespace)  # noqa: S307
+                for sentinel in pytree.tree_leaves(result):
+                    if isinstance(sentinel, int):
+                        indices.add(sentinel)
+            mutated_flat_indices = ",".join(str(i) for i in sorted(indices))
+
         def make_leaf_function_wrapper(
             fn: Callable[..., Any],
         ) -> Callable[..., tuple[Any, ...]]:
@@ -2797,6 +2839,7 @@ For now, dynamo will explicitly graph break when it encounters user code with th
             real_impl_proxy,
             fake_impl_proxy,
             input_spec_proxy,
+            mutated_flat_indices,
             *flat_arg_proxies,
         )
         result_proxy = tx.output.create_proxy(

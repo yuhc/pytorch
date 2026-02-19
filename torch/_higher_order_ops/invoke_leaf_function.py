@@ -335,13 +335,14 @@ def _make_forward(
 
 class InvokeLeafFunction(HigherOrderOperator):
     def __init__(self):
-        super().__init__("invoke_leaf_function")
+        super().__init__("invoke_leaf_function", supports_training_input_mutation=True)
 
     def __call__(
         self,
         real_fn_spec,
         fake_fn_spec,
         input_spec,
+        mutated_arg_indices,
         *flat_args,
         requires_grad_indices=(),
     ):
@@ -349,33 +350,62 @@ class InvokeLeafFunction(HigherOrderOperator):
         real_fn_spec: pytree.TreeSpec for the real function that's wrapped in dynamo
         fake_fn_spec: pytree.TreeSpec for the fake function that's wrapped in dynamo
         input_spec: pytree.TreeSpec for unflattening flat_args back to (args, kwargs)
+        mutated_arg_indices: comma-separated string of flat-arg indices that are
+            declared as mutated (e.g. "1,2"), or "" for no mutations. Encoded as a
+            string so it is a pytree leaf for the HOP schema infrastructure.
         requires_grad_indices: tuple of indices for inputs that require grad
         """
         return super().__call__(  # type: ignore[attr-defined]
             real_fn_spec,
             fake_fn_spec,
             input_spec,
+            mutated_arg_indices,
             *flat_args,
             requires_grad_indices=requires_grad_indices,
         )
 
     # pyrefly: ignore [bad-override]
-    def gen_schema(self, real_fn_spec, fake_fn_spec, input_spec, *flat_args, requires_grad_indices=()):
+    def gen_schema(
+        self,
+        real_fn_spec,
+        fake_fn_spec,
+        input_spec,
+        mutated_arg_indices,
+        *flat_args,
+        requires_grad_indices=(),
+    ):
         from torch._higher_order_ops.schema import HopSchemaGenerator
         from torch._higher_order_ops.utils import _maybe_fake_prop_ignore_unbacked
+        from torch.fx.experimental.proxy_tensor import disable_proxy_modes_tracing
 
         fake_fn = unwrap_fn_spec(fake_fn_spec)
-        with unflatten_args_with_modules(flat_args, input_spec) as (args, kwargs):
-            fake_outputs = _maybe_fake_prop_ignore_unbacked(
-                lambda *a: fake_fn(*a, **kwargs), tuple(args)
-            )
+        mutated_set = _parse_mutated_arg_indices(mutated_arg_indices)
+
+        with disable_proxy_modes_tracing():
+            if mutated_set:
+                schema_flat_args = tuple(
+                    arg.detach().clone()
+                    if isinstance(arg, torch.Tensor) and i in mutated_set
+                    else arg
+                    for i, arg in enumerate(flat_args)
+                )
+            else:
+                schema_flat_args = flat_args
+            with unflatten_args_with_modules(schema_flat_args, input_spec) as (
+                args,
+                kwargs,
+            ):
+                fake_outputs = _maybe_fake_prop_ignore_unbacked(
+                    lambda *a: fake_fn(*a, **kwargs), tuple(args)
+                )
 
         gen = HopSchemaGenerator(self)
         gen.add_arg("real_fn_spec", real_fn_spec)
         gen.add_arg("fake_fn_spec", fake_fn_spec)
         gen.add_arg("input_spec", input_spec)
+        gen.add_arg("mutated_arg_indices", mutated_arg_indices)
         for i, arg in enumerate(flat_args):
-            gen.add_arg(f"arg{i}", arg)
+            gen.add_arg(f"arg{i}", arg, is_mutated=i in mutated_set)
 
         if isinstance(fake_outputs, tuple):
             for out in fake_outputs:
@@ -423,7 +453,9 @@ invoke_leaf_function = InvokeLeafFunction()
 class InvokeLeafFunctionAutogradOp(torch.autograd.Function):
     @staticmethod
     # pyrefly: ignore [bad-override]
-    def forward(ctx, real_fn_spec, fake_fn_spec, input_spec, *flat_args):
+    def forward(
+        ctx, real_fn_spec, fake_fn_spec, input_spec, mutated_arg_indices, *flat_args
+    ):
         real_fn = unwrap_fn_spec(real_fn_spec)
 
         include_keys = torch._C._dispatch_tls_local_include_set()
@@ -479,6 +511,7 @@ class InvokeLeafFunctionAutogradOp(torch.autograd.Function):
                 new_real_fn_spec,
                 fake_fn_spec,
                 input_spec,
+                mutated_arg_indices,
                 *flat_args,
                 requires_grad_indices=requires_grad_indices,
             )
@@ -495,32 +528,53 @@ class InvokeLeafFunctionAutogradOp(torch.autograd.Function):
         _, fake_bw_spec = func_to_graphable(ctx.fake_backward)
         _, bw_input_spec = pytree.tree_flatten((grads, {}))
         fw_grads = invoke_leaf_function(
-            real_bw_spec, fake_bw_spec, bw_input_spec, *grads
+            real_bw_spec, fake_bw_spec, bw_input_spec, "", *grads
         )
-        return None, None, None, *fw_grads
+        return None, None, None, None, *fw_grads
 
 
 @invoke_leaf_function.py_autograd_impl
 def invoke_leaf_function_autograd(
-    real_fn_spec, fake_fn_spec, input_spec, *flat_args, requires_grad_indices=()
+    real_fn_spec,
+    fake_fn_spec,
+    input_spec,
+    mutated_arg_indices,
+    *flat_args,
+    requires_grad_indices=(),
 ):
     return InvokeLeafFunctionAutogradOp.apply(
-        real_fn_spec, fake_fn_spec, input_spec, *flat_args
+        real_fn_spec, fake_fn_spec, input_spec, mutated_arg_indices, *flat_args
     )
 
 
 # TODO: allow user annotated mutation and aliasing info
 @invoke_leaf_function.py_functionalize_impl
 def invoke_leaf_function_functionalization(ctx, *all_args, **kwargs):
+    from torch._higher_order_ops.auto_functionalize import (
+        can_auto_functionalize,
+        do_auto_functionalize_v2,
+    )
+    from torch._higher_order_ops.utils import HopInstance
+
+    unwrapped_args = ctx.unwrap_tensors(all_args)
+    hop_instance = HopInstance.create(invoke_leaf_function, *unwrapped_args, **kwargs)
+    if can_auto_functionalize(hop_instance):
+        return do_auto_functionalize_v2(ctx.mode, hop_instance, all_args, kwargs)
+
     from torch._higher_order_ops.effects import handle_effects
 
-    return handle_effects(
+    result = handle_effects(
         ctx.mode._allow_token_discovery,
         ctx.mode._tokens,
         invoke_leaf_function,
         all_args,
         kwargs,
     )
+    if isinstance(result, torch.Tensor):
+        return (result,)
+    if isinstance(result, list):
+        return tuple(result)
+    return result
 
 
 @invoke_leaf_function.py_impl(ProxyTorchDispatchMode)
@@ -591,24 +645,33 @@ def _validate_outputs_match(
                 )
 
 
+def _parse_mutated_arg_indices(s: str) -> set[int]:
+    return {int(x) for x in s.split(",") if x}
+
+
 def _check_no_input_mutation(
     flat_args: tuple[Any, ...],
     version_before: list[int],
+    mutated_arg_indices: str = "",
 ) -> None:
+    mutated_set = _parse_mutated_arg_indices(mutated_arg_indices)
     for i, arg in enumerate(flat_args):
-        if isinstance(arg, torch.Tensor):
-            if arg._version != version_before[i]:
+        if isinstance(arg, torch.Tensor) and arg._version != version_before[i]:
+            if i not in mutated_set:
                 raise RuntimeError(
-                    f"In-place mutation detected on input tensor at position {i} "
-                    f"(in the pytree-flattened inputs with nn.Module states expanded) in "
-                    f"@leaf_function. In-place mutations on inputs are not supported yet."
-                    f"Consider cloning the input before mutating it."
+                    f"Undeclared in-place mutation on input tensor at position {i}. "
+                    f"Declare it in @leaf_function(mutates_args=...) or avoid mutating inputs."
                 )
 
 
 @register_fake(invoke_leaf_function)
 def invoke_leaf_function_fake(
-    real_fn_spec, fake_fn_spec, input_spec, *flat_args, requires_grad_indices=()
+    real_fn_spec,
+    fake_fn_spec,
+    input_spec,
+    mutated_arg_indices,
+    *flat_args,
+    requires_grad_indices=(),
 ):
     fake_fn = unwrap_fn_spec(fake_fn_spec)
     with unflatten_args_with_modules(flat_args, input_spec) as (args, kwargs):
@@ -617,7 +680,12 @@ def invoke_leaf_function_fake(
 
 @invoke_leaf_function.py_impl(DispatchKey.CompositeExplicitAutograd)
 def invoke_leaf_function_dense(
-    real_fn_spec, fake_fn_spec, input_spec, *flat_args, requires_grad_indices=()
+    real_fn_spec,
+    fake_fn_spec,
+    input_spec,
+    mutated_arg_indices,
+    *flat_args,
+    requires_grad_indices=(),
 ):
     from torch._dynamo import config as dynamo_config
 
@@ -638,7 +706,7 @@ def invoke_leaf_function_dense(
     with unflatten_args_with_modules(flat_args, input_spec) as (args, kwargs):
         real_output = real_fn(*args, **kwargs)
 
-        _check_no_input_mutation(flat_args, version_before)
+        _check_no_input_mutation(flat_args, version_before, mutated_arg_indices)
 
         if dynamo_config.leaf_function_validate_outputs:
             fake_fn = unwrap_fn_spec(fake_fn_spec)
