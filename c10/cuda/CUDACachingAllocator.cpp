@@ -1216,10 +1216,13 @@ class DeviceCachingAllocator {
   };
   std::vector<PoolDiversion> pool_diversions;
 
-  // Count of entries in pool_diversions that have is_graph_capture == true.
-  // Protected by mutex (same as pool_diversions).  Provides O(1)
-  // has_graph_capture_underway() on the malloc/free hot path.
-  int graph_capture_count_ = 0;
+  // We manually maintain the invariant that graph_capture_count_ equals the
+  // number of entries in pool_diversions with is_graph_capture == true,
+  // updated inside zones guarded by mutex.  This mirrors the
+  // Similar to pool_diversions_empty_ pattern in CachingHostAllocator 
+  // it provides a fast path for is_capture_context() so the common case (no captures at all)
+  // avoids the CUDA API call and filter scan.
+  std::atomic<int> graph_capture_count_{0};
 
   // tracks which pools we can use as a last resort before ooming
   ska::flat_hash_set<MempoolId_t, MempoolIdHash> use_on_oom_pools;
@@ -1417,7 +1420,7 @@ class DeviceCachingAllocator {
 
     std::unique_lock<std::recursive_mutex> lock(mutex);
 
-    if (C10_LIKELY(!has_graph_capture_underway())) {
+    if (C10_LIKELY(!is_capture_context())) {
       // Processes end-of-life events for outstanding allocations used on
       // multiple streams (checks if their GPU-side uses are complete and
       // recycles their memory if so)
@@ -1489,7 +1492,7 @@ class DeviceCachingAllocator {
           // Free all non-split cached blocks and retry alloc.
           // Only skip this during actual graph capture
           // User mempools should be able to reclaim cached memory.
-          || (C10_LIKELY(!has_graph_capture_underway()) &&
+          || (C10_LIKELY(!is_capture_context()) &&
               release_cached_blocks(context, {0, 0}) &&
               alloc_block(params, true, context, lock));
     }
@@ -1763,7 +1766,7 @@ class DeviceCachingAllocator {
     cudaStreamCaptureStatus status{cudaStreamCaptureStatusNone};
   };
 
-  CaptureInfo stream_get_capture_info(cudaStream_t stream) {
+  CaptureInfo stream_get_capture_info(cudaStream_t stream) const {
     CaptureInfo info{};
 #if (defined(CUDA_VERSION) && CUDA_VERSION >= 13000)
     C10_CUDA_CHECK(cudaStreamGetCaptureInfo(
@@ -2019,7 +2022,7 @@ class DeviceCachingAllocator {
 
     // If the block has been used on more than one stream, handle accordingly.
     if (!block->stream_uses.empty()) {
-      if (C10_UNLIKELY(has_graph_capture_underway())) {
+      if (C10_UNLIKELY(is_capture_context())) {
         if (CUDAAllocatorConfig::graph_capture_record_stream_reuse()) {
           // record_free_markers returns a vector of free markers,
           // or an empty vector if any associated stream is not currently
@@ -2100,7 +2103,7 @@ class DeviceCachingAllocator {
       return;
     }
     block->stream_uses.insert(stream);
-    if (C10_UNLIKELY(has_graph_capture_underway())) {
+    if (C10_UNLIKELY(is_capture_context())) {
       block_to_cudagraph_stream_uses[block].insert(stream);
     }
   }
@@ -3096,8 +3099,36 @@ class DeviceCachingAllocator {
     return subsumed_size;
   }
 
-  bool has_graph_capture_underway() const {
-    return graph_capture_count_ > 0;
+  // Returns true if the current thread is in a CUDA graph capture or
+  // capture-like context (e.g., warmup).  Safety guards that
+  // protect against illegal CUDA API calls during capture should call this.
+  //
+  // Three layers, from cheapest to most expensive:
+  //   1. Atomic fast path: graph_capture_count_ == 0 means no captures or
+  //      warmups are active on this device -- return false immediately.
+  //   2. CUDA stream query: getCurrentCUDAStream + cudaStreamGetCaptureInfo
+  //      checks if the calling thread's stream is actually being captured.
+  //   3. Pool diversion scan: a matching diversion with is_graph_capture=true
+  //      handles warmup (stream is NOT capturing but capture-like behavior is desired).
+  //
+  // This is per-thread: thread 0 capturing does not affect thread 1.
+  bool is_capture_context() const {
+    if (C10_LIKELY(
+            graph_capture_count_.load(std::memory_order_relaxed) == 0)) {
+      return false;
+    }
+    cudaStream_t stream = cuda::getCurrentCUDAStream(device_id).stream();
+    if (stream_get_capture_info(stream).status !=
+        cudaStreamCaptureStatusNone) {
+      return true;
+    }
+    for (auto it = pool_diversions.rbegin(); it != pool_diversions.rend();
+         ++it) {
+      if (it->is_graph_capture && it->filter(stream)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   BlockPool& get_pool(size_t size, cudaStream_t stream) {
@@ -3471,7 +3502,7 @@ class DeviceCachingAllocator {
       const std::shared_ptr<GatheredContext>& context,
       MempoolId_t mempool_id) {
     if (mempool_id.first == 0 && mempool_id.second == 0 &&
-        !has_graph_capture_underway()) {
+        !is_capture_context()) {
       // If no graph capture is underway, we can release *all* default pool
       // blocks.
 
@@ -3687,7 +3718,7 @@ class DeviceCachingAllocator {
 
     // This function syncs, so graph capture should not be underway. Might as
     // well make sure capture-deferred end of life events get processed too.
-    TORCH_INTERNAL_ASSERT(!has_graph_capture_underway());
+    TORCH_INTERNAL_ASSERT(!is_capture_context());
     insert_events_deferred_until_no_capture(context);
 
     for (auto it = cuda_events.begin(); it != cuda_events.end();) {

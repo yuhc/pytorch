@@ -508,7 +508,11 @@ class DeviceCachingAllocator {
     bool is_graph_capture;
   };
   std::vector<PoolDiversion> pool_diversions;
-  int graph_capture_count_ = 0;
+
+  // Mirrors graph_capture_count_ in CUDACachingAllocator: tracks the
+  // number of pool_diversions entries with is_graph_capture == true.
+  // Provides a fast path for is_capture_context().
+  std::atomic<int> graph_capture_count_{0};
 
   ska::flat_hash_map<MempoolId_t, std::unique_ptr<PrivatePool>, MempoolIdHash>
       graph_pools;
@@ -674,7 +678,7 @@ class DeviceCachingAllocator {
   }
 
   bool has_graph_capture_underway() const {
-    return graph_capture_count_ > 0;
+    return graph_capture_count_.load(std::memory_order_relaxed) > 0;
   }
 
   BlockPool& get_pool(size_t size, sycl::queue* queue) {
@@ -1137,7 +1141,7 @@ class DeviceCachingAllocator {
       MempoolId_t mempool_id) {
     bool streams_synced = false;
     if (mempool_id.first == 0 && mempool_id.second == 0 &&
-        !has_graph_capture_underway()) {
+        !is_capture_context()) {
       synchronize_and_free_events(context);
       // See Note [Safe to Free Blocks on BlockPool]
       c10::xpu::syncStreamsOnDevice(device_index);
@@ -1366,7 +1370,7 @@ class DeviceCachingAllocator {
     auto context = maybeGatherContext(RecordContext::STATE);
 
     std::scoped_lock<std::recursive_mutex> lock(mutex);
-    if (C10_LIKELY(!has_graph_capture_underway())) {
+    if (C10_LIKELY(!is_capture_context())) {
       process_events(context);
     }
     size_t size = round_size(orig_size);
